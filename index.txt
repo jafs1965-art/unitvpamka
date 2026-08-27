@@ -1,0 +1,2122 @@
+Estrutura
+unipamka/
+├── config.php
+├── index.php
+├── login.php
+├── logout.php
+├── api.php
+├── database.php
+├── functions.php
+├── assets/
+│   ├── style.css
+│   └── app.js
+└── data/
+    └── .htaccess
+1. config.php
+<?php
+
+session_start();
+
+define('APP_NAME', 'UniPamka');
+define('DB_FILE', __DIR__ . '/data/unipamka.sqlite');
+
+define('ADMIN_USER', 'admin');
+
+/*
+ * Troque esta senha imediatamente em produção.
+ * Gere um hash com:
+ * php -r "echo password_hash('SUA_SENHA', PASSWORD_DEFAULT);"
+ */
+define(
+    'ADMIN_PASSWORD_HASH',
+    '$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC7q8hKqK4VxY8h8gV6'
+);
+
+/*
+ * Chave de 32 bytes para AES-256.
+ * Em produção, coloque em variável de ambiente.
+ */
+define(
+    'AES_KEY',
+    'CHANGE_THIS_TO_A_RANDOM_32_BYTE_SECRET!'
+);
+
+define('AES_IV_LENGTH', 16);
+
+date_default_timezone_set('America/Sao_Paulo');
+
+require_once __DIR__ . '/database.php';
+require_once __DIR__ . '/functions.php';
+2. database.php
+<?php
+
+function db()
+{
+    static $db = null;
+
+    if ($db !== null) {
+        return $db;
+    }
+
+    $dir = dirname(DB_FILE);
+
+    if (!is_dir($dir)) {
+        mkdir($dir, 0755, true);
+    }
+
+    $db = new SQLite3(DB_FILE);
+
+    $db->exec('PRAGMA foreign_keys = ON');
+
+    $db->exec("
+        CREATE TABLE IF NOT EXISTS clients (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            mac TEXT NOT NULL,
+            username TEXT DEFAULT '',
+            password TEXT DEFAULT '',
+            playlist_url TEXT DEFAULT '',
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    ");
+
+    $db->exec("
+        CREATE TABLE IF NOT EXISTS notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            message TEXT NOT NULL,
+            duration INTEGER DEFAULT 5,
+            scope TEXT DEFAULT 'all',
+            active INTEGER DEFAULT 1,
+            created_at TEXT NOT NULL
+        )
+    ");
+
+    $db->exec("
+        CREATE TABLE IF NOT EXISTS settings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            setting_key TEXT UNIQUE NOT NULL,
+            setting_value TEXT DEFAULT ''
+        )
+    ");
+
+    $db->exec("
+        CREATE TABLE IF NOT EXISTS visitor_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ip TEXT NOT NULL,
+            user_agent TEXT DEFAULT '',
+            visited_at TEXT NOT NULL
+        )
+    ");
+
+    return $db;
+}
+3. functions.php
+<?php
+
+function e($value)
+{
+    return htmlspecialchars(
+        (string)$value,
+        ENT_QUOTES,
+        'UTF-8'
+    );
+}
+
+function logged_in()
+{
+    return !empty($_SESSION['admin_logged']);
+}
+
+function require_login()
+{
+    if (!logged_in()) {
+        header('Location: login.php');
+        exit;
+    }
+}
+
+function csrf_token()
+{
+    if (empty($_SESSION['csrf'])) {
+        $_SESSION['csrf'] = bin2hex(random_bytes(32));
+    }
+
+    return $_SESSION['csrf'];
+}
+
+function verify_csrf($token)
+{
+    return isset($_SESSION['csrf'])
+        && hash_equals($_SESSION['csrf'], $token);
+}
+
+function normalize_mac($mac)
+{
+    $mac = strtoupper(trim($mac));
+    $mac = preg_replace('/[^A-F0-9]/', '', $mac);
+
+    if (strlen($mac) !== 12) {
+        return '';
+    }
+
+    return implode(':', str_split($mac, 2));
+}
+
+function days_remaining($expires)
+{
+    $now = new DateTime();
+    $end = new DateTime($expires);
+
+    $seconds = $end->getTimestamp() - $now->getTimestamp();
+
+    if ($seconds <= 0) {
+        return 0;
+    }
+
+    return (int)ceil($seconds / 86400);
+}
+
+function encrypt_panel_url($plain)
+{
+    $key = hash('sha256', AES_KEY, true);
+
+    $iv = random_bytes(AES_IV_LENGTH);
+
+    $encrypted = openssl_encrypt(
+        $plain,
+        'AES-256-CBC',
+        $key,
+        OPENSSL_RAW_DATA,
+        $iv
+    );
+
+    return base64_encode($iv . $encrypted);
+}
+
+function decrypt_panel_url($encoded)
+{
+    $raw = base64_decode($encoded, true);
+
+    if (!$raw || strlen($raw) <= AES_IV_LENGTH) {
+        return false;
+    }
+
+    $iv = substr($raw, 0, AES_IV_LENGTH);
+    $encrypted = substr($raw, AES_IV_LENGTH);
+
+    $key = hash('sha256', AES_KEY, true);
+
+    return openssl_decrypt(
+        $encrypted,
+        'AES-256-CBC',
+        $key,
+        OPENSSL_RAW_DATA,
+        $iv
+    );
+}
+
+function setting($key, $default = '')
+{
+    $stmt = db()->prepare(
+        'SELECT setting_value FROM settings WHERE setting_key = :key'
+    );
+
+    $stmt->bindValue(':key', $key, SQLITE3_TEXT);
+
+    $result = $stmt->execute()->fetchArray(SQLITE3_ASSOC);
+
+    return $result
+        ? $result['setting_value']
+        : $default;
+}
+
+function save_setting($key, $value)
+{
+    $stmt = db()->prepare("
+        INSERT INTO settings(setting_key, setting_value)
+        VALUES(:key, :value)
+        ON CONFLICT(setting_key)
+        DO UPDATE SET setting_value = excluded.setting_value
+    ");
+
+    $stmt->bindValue(':key', $key, SQLITE3_TEXT);
+    $stmt->bindValue(':value', $value, SQLITE3_TEXT);
+
+    return $stmt->execute();
+}
+
+function parse_m3u($content)
+{
+    $lines = preg_split('/\r\n|\r|\n/', $content);
+
+    $items = [];
+    $current = [];
+
+    foreach ($lines as $line) {
+
+        $line = trim($line);
+
+        if ($line === '') {
+            continue;
+        }
+
+        if (strpos($line, '#EXTINF:') === 0) {
+
+            $current = [
+                'name' => '',
+                'logo' => '',
+                'group' => ''
+            ];
+
+            if (preg_match('/tvg-logo="([^"]*)"/i', $line, $m)) {
+                $current['logo'] = $m[1];
+            }
+
+            if (preg_match('/group-title="([^"]*)"/i', $line, $m)) {
+                $current['group'] = $m[1];
+            }
+
+            $parts = explode(',', $line, 2);
+
+            if (isset($parts[1])) {
+                $current['name'] = trim($parts[1]);
+            }
+
+        } elseif (
+            strpos($line, '#') !== 0 &&
+            !empty($current)
+        ) {
+
+            $current['url'] = $line;
+
+            $items[] = $current;
+
+            $current = [];
+        }
+    }
+
+    return $items;
+}
+
+function parse_xtream_url($url)
+{
+    $parts = parse_url(trim($url));
+
+    if (empty($parts['host'])) {
+        return false;
+    }
+
+    parse_str(
+        isset($parts['query']) ? $parts['query'] : '',
+        $query
+    );
+
+    $result = [
+        'server' => '',
+        'username' => '',
+        'password' => ''
+    ];
+
+    $scheme = isset($parts['scheme'])
+        ? $parts['scheme']
+        : 'http';
+
+    $port = isset($parts['port'])
+        ? ':' . $parts['port']
+        : '';
+
+    $result['server'] =
+        $scheme . '://' .
+        $parts['host'] .
+        $port;
+
+    if (isset($query['username'])) {
+        $result['username'] = $query['username'];
+    }
+
+    if (isset($query['password'])) {
+        $result['password'] = $query['password'];
+    }
+
+    return $result;
+}
+
+function log_visitor()
+{
+    $ip = isset($_SERVER['REMOTE_ADDR'])
+        ? $_SERVER['REMOTE_ADDR']
+        : 'unknown';
+
+    $ua = isset($_SERVER['HTTP_USER_AGENT'])
+        ? $_SERVER['HTTP_USER_AGENT']
+        : '';
+
+    $stmt = db()->prepare("
+        INSERT INTO visitor_logs
+        (ip, user_agent, visited_at)
+        VALUES(:ip, :ua, :date)
+    ");
+
+    $stmt->bindValue(':ip', $ip, SQLITE3_TEXT);
+    $stmt->bindValue(':ua', $ua, SQLITE3_TEXT);
+    $stmt->bindValue(
+        ':date',
+        date('Y-m-d H:i:s'),
+        SQLITE3_TEXT
+    );
+
+    $stmt->execute();
+}
+4. login.php
+<?php
+
+require_once __DIR__ . '/config.php';
+
+if (logged_in()) {
+    header('Location: index.php');
+    exit;
+}
+
+$error = '';
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+
+    $user = isset($_POST['username'])
+        ? trim($_POST['username'])
+        : '';
+
+    $pass = isset($_POST['password'])
+        ? $_POST['password']
+        : '';
+
+    if (
+        hash_equals(ADMIN_USER, $user) &&
+        password_verify($pass, ADMIN_PASSWORD_HASH)
+    ) {
+
+        session_regenerate_id(true);
+
+        $_SESSION['admin_logged'] = true;
+
+        header('Location: index.php');
+        exit;
+    }
+
+    $error = 'Usuário ou senha inválidos.';
+}
+?>
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+
+<title><?= e(APP_NAME) ?> - Login</title>
+
+<link rel="stylesheet"
+href="https://cdn.jsdelivr.net/npm/bootstrap@4.6.2/dist/css/bootstrap.min.css">
+
+<style>
+body{
+    min-height:100vh;
+    background:
+        radial-gradient(circle at 20% 20%,#243b70,transparent 35%),
+        radial-gradient(circle at 80% 80%,#6a1b72,transparent 35%),
+        #070b16;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    color:#fff;
+}
+
+.login-card{
+    width:390px;
+    padding:35px;
+    border-radius:22px;
+    background:rgba(17,24,39,.92);
+    border:1px solid rgba(255,255,255,.08);
+    box-shadow:0 25px 80px rgba(0,0,0,.55);
+}
+
+.logo{
+    font-size:28px;
+    font-weight:800;
+    text-align:center;
+    margin-bottom:25px;
+}
+
+.logo span{
+    color:#7c5cff;
+}
+</style>
+</head>
+
+<body>
+
+<div class="login-card">
+
+    <div class="logo">
+        Uni<span>Pamka</span>
+    </div>
+
+    <?php if ($error): ?>
+        <div class="alert alert-danger">
+            <?= e($error) ?>
+        </div>
+    <?php endif; ?>
+
+    <form method="post">
+
+        <div class="form-group">
+            <label>Usuário</label>
+            <input
+                type="text"
+                name="username"
+                class="form-control"
+                required
+            >
+        </div>
+
+        <div class="form-group">
+            <label>Senha</label>
+            <input
+                type="password"
+                name="password"
+                class="form-control"
+                required
+            >
+        </div>
+
+        <button class="btn btn-primary btn-block">
+            Entrar no painel
+        </button>
+
+    </form>
+
+</div>
+
+</body>
+</html>
+5. logout.php
+<?php
+
+require_once __DIR__ . '/config.php';
+
+$_SESSION = [];
+
+if (ini_get('session.use_cookies')) {
+
+    $params = session_get_cookie_params();
+
+    setcookie(
+        session_name(),
+        '',
+        time() - 42000,
+        $params['path'],
+        $params['domain'],
+        $params['secure'],
+        $params['httponly']
+    );
+}
+
+session_destroy();
+
+header('Location: login.php');
+exit;
+6. api.php
+
+Aqui ficam as operações de cadastro, edição e exclusão.
+
+<?php
+
+require_once __DIR__ . '/config.php';
+
+header('Content-Type: application/json; charset=utf-8');
+
+if (!logged_in()) {
+    http_response_code(401);
+
+    echo json_encode([
+        'success' => false,
+        'message' => 'Não autenticado.'
+    ]);
+
+    exit;
+}
+
+$action = isset($_POST['action'])
+    ? $_POST['action']
+    : '';
+
+if (!verify_csrf($_POST['csrf'] ?? '')) {
+
+    http_response_code(403);
+
+    echo json_encode([
+        'success' => false,
+        'message' => 'Token CSRF inválido.'
+    ]);
+
+    exit;
+}
+
+try {
+
+    switch ($action) {
+
+        case 'save_client':
+
+            $id = (int)($_POST['id'] ?? 0);
+
+            $name = trim($_POST['name'] ?? '');
+
+            $mac = normalize_mac(
+                $_POST['mac'] ?? ''
+            );
+
+            $username = trim(
+                $_POST['username'] ?? ''
+            );
+
+            $password = trim(
+                $_POST['password'] ?? ''
+            );
+
+            $playlist = trim(
+                $_POST['playlist_url'] ?? ''
+            );
+
+            $expires = trim(
+                $_POST['expires_at'] ?? ''
+            );
+
+            if ($name === '' || $mac === '' || $expires === '') {
+
+                throw new Exception(
+                    'Preencha nome, MAC e validade.'
+                );
+            }
+
+            $now = date('Y-m-d H:i:s');
+
+            if ($id > 0) {
+
+                $stmt = db()->prepare("
+                    UPDATE clients SET
+                        name=:name,
+                        mac=:mac,
+                        username=:username,
+                        password=:password,
+                        playlist_url=:playlist,
+                        expires_at=:expires,
+                        updated_at=:updated
+                    WHERE id=:id
+                ");
+
+                $stmt->bindValue(':id', $id, SQLITE3_INTEGER);
+
+            } else {
+
+                $stmt = db()->prepare("
+                    INSERT INTO clients
+                    (
+                        name,
+                        mac,
+                        username,
+                        password,
+                        playlist_url,
+                        expires_at,
+                        created_at,
+                        updated_at
+                    )
+                    VALUES
+                    (
+                        :name,
+                        :mac,
+                        :username,
+                        :password,
+                        :playlist,
+                        :expires,
+                        :created,
+                        :updated
+                    )
+                ");
+
+                $stmt->bindValue(
+                    ':created',
+                    $now,
+                    SQLITE3_TEXT
+                );
+            }
+
+            $stmt->bindValue(':name', $name, SQLITE3_TEXT);
+            $stmt->bindValue(':mac', $mac, SQLITE3_TEXT);
+            $stmt->bindValue(':username', $username, SQLITE3_TEXT);
+            $stmt->bindValue(':password', $password, SQLITE3_TEXT);
+            $stmt->bindValue(':playlist', $playlist, SQLITE3_TEXT);
+            $stmt->bindValue(':expires', $expires, SQLITE3_TEXT);
+            $stmt->bindValue(':updated', $now, SQLITE3_TEXT);
+
+            $stmt->execute();
+
+            echo json_encode([
+                'success' => true,
+                'message' => 'Cliente salvo com sucesso.'
+            ]);
+
+            break;
+
+
+        case 'delete_client':
+
+            $id = (int)($_POST['id'] ?? 0);
+
+            $stmt = db()->prepare(
+                'DELETE FROM clients WHERE id=:id'
+            );
+
+            $stmt->bindValue(
+                ':id',
+                $id,
+                SQLITE3_INTEGER
+            );
+
+            $stmt->execute();
+
+            echo json_encode([
+                'success' => true,
+                'message' => 'Cliente removido.'
+            ]);
+
+            break;
+
+
+        case 'parse_url':
+
+            $url = trim($_POST['url'] ?? '');
+
+            if ($url === '') {
+                throw new Exception('URL não informada.');
+            }
+
+            $xtream = parse_xtream_url($url);
+
+            $m3u = [];
+
+            /*
+             * Só processamos conteúdo M3U explicitamente
+             * fornecido ao painel.
+             */
+            if (preg_match('/\.m3u(\?.*)?$/i', $url)) {
+
+                $context = stream_context_create([
+                    'http' => [
+                        'timeout' => 8,
+                        'user_agent' => 'UniPamka/1.0'
+                    ]
+                ]);
+
+                $content = @file_get_contents(
+                    $url,
+                    false,
+                    $context
+                );
+
+                if ($content !== false) {
+                    $m3u = parse_m3u($content);
+                }
+            }
+
+            echo json_encode([
+                'success' => true,
+                'xtream' => $xtream,
+                'm3u_count' => count($m3u),
+                'm3u' => array_slice($m3u, 0, 100)
+            ]);
+
+            break;
+
+
+        case 'save_notification':
+
+            $message = trim(
+                $_POST['message'] ?? ''
+            );
+
+            $duration = max(
+                1,
+                min(
+                    300,
+                    (int)($_POST['duration'] ?? 5)
+                )
+            );
+
+            $scope = $_POST['scope'] ?? 'all';
+
+            $allowed = [
+                'all',
+                'channels',
+                'movies'
+            ];
+
+            if (!in_array($scope, $allowed, true)) {
+                $scope = 'all';
+            }
+
+            $stmt = db()->prepare("
+                INSERT INTO notifications
+                (message,duration,scope,active,created_at)
+                VALUES
+                (:message,:duration,:scope,1,:date)
+            ");
+
+            $stmt->bindValue(
+                ':message',
+                $message,
+                SQLITE3_TEXT
+            );
+
+            $stmt->bindValue(
+                ':duration',
+                $duration,
+                SQLITE3_INTEGER
+            );
+
+            $stmt->bindValue(
+                ':scope',
+                $scope,
+                SQLITE3_TEXT
+            );
+
+            $stmt->bindValue(
+                ':date',
+                date('Y-m-d H:i:s'),
+                SQLITE3_TEXT
+            );
+
+            $stmt->execute();
+
+            echo json_encode([
+                'success' => true,
+                'message' => 'Notificação criada.'
+            ]);
+
+            break;
+
+
+        case 'save_app':
+
+            $panelUrl = trim(
+                $_POST['panel_url'] ?? ''
+            );
+
+            $package = trim(
+                $_POST['package_name'] ?? ''
+            );
+
+            $apkUrl = trim(
+                $_POST['apk_url'] ?? ''
+            );
+
+            if (
+                $panelUrl &&
+                !filter_var(
+                    $panelUrl,
+                    FILTER_VALIDATE_URL
+                )
+            ) {
+                throw new Exception(
+                    'URL do painel inválida.'
+                );
+            }
+
+            if (
+                $apkUrl &&
+                !filter_var(
+                    $apkUrl,
+                    FILTER_VALIDATE_URL
+                )
+            ) {
+                throw new Exception(
+                    'URL do APK inválida.'
+                );
+            }
+
+            if (
+                $package &&
+                !preg_match(
+                    '/^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/',
+                    $package
+                )
+            ) {
+                throw new Exception(
+                    'Package Name Android inválido.'
+                );
+            }
+
+            if ($panelUrl) {
+                save_setting(
+                    'panel_url',
+                    encrypt_panel_url($panelUrl)
+                );
+            }
+
+            save_setting(
+                'package_name',
+                $package
+            );
+
+            save_setting(
+                'apk_url',
+                $apkUrl
+            );
+
+            echo json_encode([
+                'success' => true,
+                'message' => 'Configuração do aplicativo salva.'
+            ]);
+
+            break;
+
+
+        default:
+
+            throw new Exception(
+                'Ação desconhecida.'
+            );
+    }
+
+} catch (Exception $e) {
+
+    http_response_code(400);
+
+    echo json_encode([
+        'success' => false,
+        'message' => $e->getMessage()
+    ]);
+}
+7. index.php
+<?php
+
+require_once __DIR__ . '/config.php';
+
+require_login();
+
+$db = db();
+
+log_visitor();
+
+$total = $db->querySingle(
+    'SELECT COUNT(*) FROM clients'
+);
+
+$active = 0;
+$expired = 0;
+
+$result = $db->query(
+    'SELECT expires_at FROM clients'
+);
+
+while ($row = $result->fetchArray(SQLITE3_ASSOC)) {
+
+    if (days_remaining($row['expires_at']) > 0) {
+        $active++;
+    } else {
+        $expired++;
+    }
+}
+
+$clients = $db->query("
+    SELECT *
+    FROM clients
+    ORDER BY id DESC
+");
+
+$csrf = csrf_token();
+
+?>
+<!DOCTYPE html>
+<html lang="pt-BR">
+
+<head>
+
+<meta charset="UTF-8">
+
+<meta name="viewport"
+content="width=device-width,initial-scale=1">
+
+<title><?= e(APP_NAME) ?> - Dashboard</title>
+
+<link rel="stylesheet"
+href="https://cdn.jsdelivr.net/npm/bootstrap@4.6.2/dist/css/bootstrap.min.css">
+
+<link rel="stylesheet"
+href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/5.15.4/css/all.min.css">
+
+<link rel="stylesheet"
+href="assets/style.css">
+
+</head>
+
+<body>
+
+<nav class="navbar navbar-dark navbar-expand-lg topbar">
+
+    <a class="navbar-brand font-weight-bold">
+        <i class="fas fa-tv"></i>
+        Uni<span>Pamka</span>
+    </a>
+
+    <div class="ml-auto">
+
+        <a href="logout.php"
+           class="btn btn-outline-light btn-sm">
+            <i class="fas fa-sign-out-alt"></i>
+            Sair
+        </a>
+
+    </div>
+
+</nav>
+
+<div class="container-fluid py-4">
+
+<div class="row">
+
+<div class="col-md-4 mb-4">
+
+<div class="stat-card purple">
+
+<i class="fas fa-users"></i>
+
+<div>
+<small>Total de clientes</small>
+<h2><?= $total ?></h2>
+</div>
+
+</div>
+
+</div>
+
+<div class="col-md-4 mb-4">
+
+<div class="stat-card green">
+
+<i class="fas fa-check-circle"></i>
+
+<div>
+<small>Acessos ativos</small>
+<h2><?= $active ?></h2>
+</div>
+
+</div>
+
+</div>
+
+<div class="col-md-4 mb-4">
+
+<div class="stat-card red">
+
+<i class="fas fa-clock"></i>
+
+<div>
+<small>Expirados</small>
+<h2><?= $expired ?></h2>
+</div>
+
+</div>
+
+</div>
+
+</div>
+
+
+<div class="panel-card">
+
+<div class="panel-header">
+
+<div>
+<h4>Gestão de acessos</h4>
+<small>Clientes cadastrados por MAC Address</small>
+</div>
+
+<button
+class="btn btn-primary"
+data-toggle="modal"
+data-target="#clientModal">
+
+<i class="fas fa-plus"></i>
+Novo cliente
+
+</button>
+
+</div>
+
+
+<div class="mb-3">
+
+<input
+id="search"
+type="search"
+class="form-control"
+placeholder="Buscar por nome, MAC ou usuário...">
+
+</div>
+
+
+<div class="table-responsive">
+
+<table class="table table-dark table-hover">
+
+<thead>
+
+<tr>
+<th>Cliente</th>
+<th>MAC Address</th>
+<th>Usuário</th>
+<th>Validade</th>
+<th>Dias restantes</th>
+<th>Ações</th>
+</tr>
+
+</thead>
+
+<tbody id="clientTable">
+
+<?php while ($client = $clients->fetchArray(SQLITE3_ASSOC)): ?>
+
+<?php
+$days = days_remaining(
+    $client['expires_at']
+);
+
+$statusClass = $days > 0
+    ? 'badge-success'
+    : 'badge-danger';
+?>
+
+<tr>
+
+<td>
+<strong>
+<?= e($client['name']) ?>
+</strong>
+</td>
+
+<td>
+<code>
+<?= e($client['mac']) ?>
+</code>
+</td>
+
+<td>
+<?= e($client['username']) ?>
+</td>
+
+<td>
+<?= e($client['expires_at']) ?>
+</td>
+
+<td>
+<span class="badge <?= $statusClass ?>">
+<?= $days ?> dias
+</span>
+</td>
+
+<td>
+
+<button
+class="btn btn-sm btn-outline-info edit-client"
+data-id="<?= (int)$client['id'] ?>"
+data-name="<?= e($client['name']) ?>"
+data-mac="<?= e($client['mac']) ?>"
+data-username="<?= e($client['username']) ?>"
+data-password="<?= e($client['password']) ?>"
+data-playlist="<?= e($client['playlist_url']) ?>"
+data-expires="<?= e($client['expires_at']) ?>">
+
+<i class="fas fa-edit"></i>
+
+</button>
+
+
+<button
+class="btn btn-sm btn-outline-danger delete-client"
+data-id="<?= (int)$client['id'] ?>">
+
+<i class="fas fa-trash"></i>
+
+</button>
+
+</td>
+
+</tr>
+
+<?php endwhile; ?>
+
+</tbody>
+
+</table>
+
+</div>
+
+</div>
+
+
+<div class="row mt-4">
+
+<div class="col-lg-6 mb-4">
+
+<div class="panel-card">
+
+<h4>
+<i class="fas fa-bullhorn"></i>
+Notificações
+</h4>
+
+<form id="notificationForm">
+
+<input type="hidden"
+name="csrf"
+value="<?= e($csrf) ?>">
+
+<input type="hidden"
+name="action"
+value="save_notification">
+
+<div class="form-group">
+
+<label>Mensagem</label>
+
+<textarea
+name="message"
+class="form-control"
+rows="3"
+required></textarea>
+
+</div>
+
+<div class="form-group">
+
+<label>Duração em segundos</label>
+
+<input
+type="number"
+name="duration"
+class="form-control"
+value="5"
+min="1"
+max="300">
+
+</div>
+
+<div class="form-group">
+
+<label>Escopo</label>
+
+<select
+name="scope"
+class="form-control">
+
+<option value="all">
+Todos
+</option>
+
+<option value="channels">
+Só canais
+</option>
+
+<option value="movies">
+Só filmes e séries
+</option>
+
+</select>
+
+</div>
+
+<button class="btn btn-primary">
+Salvar notificação
+</button>
+
+</form>
+
+</div>
+
+</div>
+
+
+<div class="col-lg-6 mb-4">
+
+<div class="panel-card">
+
+<h4>
+<i class="fab fa-android"></i>
+Conexão do aplicativo
+</h4>
+
+<form id="appForm">
+
+<input type="hidden"
+name="csrf"
+value="<?= e($csrf) ?>">
+
+<input type="hidden"
+name="action"
+value="save_app">
+
+
+<div class="form-group">
+
+<label>URL do painel</label>
+
+<input
+type="url"
+name="panel_url"
+class="form-control"
+placeholder="https://dominio.com/api">
+
+<small class="text-muted">
+Armazenada de forma criptografada.
+</small>
+
+</div>
+
+
+<div class="form-group">
+
+<label>Package Name</label>
+
+<input
+type="text"
+name="package_name"
+class="form-control"
+placeholder="com.exemplo.app">
+
+</div>
+
+
+<div class="form-group">
+
+<label>URL de atualização APK</label>
+
+<input
+type="url"
+name="apk_url"
+class="form-control"
+placeholder="https://dominio.com/app.apk">
+
+</div>
+
+
+<button class="btn btn-primary">
+Salvar configuração
+</button>
+
+</form>
+
+</div>
+
+</div>
+
+</div>
+
+
+<div class="panel-card mt-2">
+
+<h4>
+<i class="fas fa-user-secret"></i>
+Snoop — Logs de visitantes
+</h4>
+
+<div class="table-responsive">
+
+<table class="table table-dark">
+
+<thead>
+
+<tr>
+<th>IP</th>
+<th>User Agent</th>
+<th>Data / Hora</th>
+</tr>
+
+</thead>
+
+<tbody>
+
+<?php
+
+$logs = $db->query("
+    SELECT *
+    FROM visitor_logs
+    ORDER BY id DESC
+    LIMIT 100
+");
+
+while ($log = $logs->fetchArray(SQLITE3_ASSOC)):
+
+?>
+
+<tr>
+
+<td>
+<?= e($log['ip']) ?>
+</td>
+
+<td>
+<small>
+<?= e($log['user_agent']) ?>
+</small>
+</td>
+
+<td>
+<?= e($log['visited_at']) ?>
+</td>
+
+</tr>
+
+<?php endwhile; ?>
+
+</tbody>
+
+</table>
+
+</div>
+
+</div>
+
+</div>
+
+
+<!-- MODAL CLIENTE -->
+
+<div
+class="modal fade"
+id="clientModal">
+
+<div class="modal-dialog modal-lg">
+
+<div class="modal-content dark-modal">
+
+<div class="modal-header">
+
+<h5 class="modal-title">
+Cadastro de cliente
+</h5>
+
+<button
+type="button"
+class="close text-white"
+data-dismiss="modal">
+
+&times;
+
+</button>
+
+</div>
+
+<div class="modal-body">
+
+<form id="clientForm">
+
+<input type="hidden"
+name="csrf"
+value="<?= e($csrf) ?>">
+
+<input type="hidden"
+name="action"
+value="save_client">
+
+<input type="hidden"
+name="id"
+id="client_id"
+value="0">
+
+
+<div class="row">
+
+<div class="col-md-6">
+
+<div class="form-group">
+
+<label>Nome</label>
+
+<input
+type="text"
+name="name"
+id="client_name"
+class="form-control"
+required>
+
+</div>
+
+</div>
+
+
+<div class="col-md-6">
+
+<div class="form-group">
+
+<label>MAC Address</label>
+
+<input
+type="text"
+name="mac"
+id="client_mac"
+class="form-control"
+placeholder="00:11:22:33:44:55"
+required>
+
+</div>
+
+</div>
+
+
+<div class="col-md-6">
+
+<div class="form-group">
+
+<label>Username</label>
+
+<input
+type="text"
+name="username"
+id="client_username"
+class="form-control">
+
+</div>
+
+</div>
+
+
+<div class="col-md-6">
+
+<div class="form-group">
+
+<label>Password</label>
+
+<input
+type="text"
+name="password"
+id="client_password"
+class="form-control">
+
+</div>
+
+</div>
+
+
+<div class="col-12">
+
+<div class="form-group">
+
+<label>URL Xtream / M3U</label>
+
+<div class="input-group">
+
+<input
+type="url"
+name="playlist_url"
+id="client_playlist"
+class="form-control">
+
+<div class="input-group-append">
+
+<button
+type="button"
+id="parseUrl"
+class="btn btn-info">
+
+Extrair dados
+
+</button>
+
+</div>
+
+</div>
+
+<div
+id="parseResult"
+class="small mt-2">
+</div>
+
+</div>
+
+</div>
+
+
+<div class="col-md-6">
+
+<div class="form-group">
+
+<label>Data de expiração</label>
+
+<input
+type="datetime-local"
+name="expires_at"
+id="client_expires"
+class="form-control"
+required>
+
+</div>
+
+</div>
+
+</div>
+
+
+<button
+type="submit"
+class="btn btn-primary">
+
+<i class="fas fa-save"></i>
+Salvar cliente
+
+</button>
+
+</form>
+
+</div>
+
+</div>
+
+</div>
+
+</div>
+
+
+<script src="https://code.jquery.com/jquery-3.6.4.min.js"></script>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@4.6.2/dist/js/bootstrap.bundle.min.js"></script>
+
+<script src="assets/app.js"></script>
+
+</body>
+</html>
+8. assets/style.css
+:root {
+    --bg: #070b16;
+    --card: #101827;
+    --card2: #141e31;
+    --primary: #7257ff;
+    --cyan: #00d4ff;
+    --green: #00d084;
+    --red: #ff4d6d;
+    --text: #f4f7ff;
+    --muted: #8d99ae;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    background:
+        radial-gradient(
+            circle at 10% 0%,
+            rgba(114,87,255,.18),
+            transparent 30%
+        ),
+        radial-gradient(
+            circle at 90% 100%,
+            rgba(0,212,255,.12),
+            transparent 30%
+        ),
+        var(--bg);
+
+    color: var(--text);
+
+    min-height: 100vh;
+
+    font-family:
+        -apple-system,
+        BlinkMacSystemFont,
+        "Segoe UI",
+        sans-serif;
+}
+
+.topbar {
+    background: rgba(8,12,24,.9);
+
+    border-bottom:
+        1px solid rgba(255,255,255,.07);
+
+    backdrop-filter: blur(15px);
+}
+
+.navbar-brand span {
+    color: var(--primary);
+}
+
+.form-control,
+.custom-select {
+    background: #0b1220;
+    border: 1px solid #26334a;
+    color: #fff;
+}
+
+.form-control:focus,
+.custom-select:focus {
+    background: #0b1220;
+    color: #fff;
+    border-color: var(--primary);
+
+    box-shadow:
+        0 0 0 .2rem rgba(114,87,255,.15);
+}
+
+.form-control::placeholder {
+    color: #68758b;
+}
+
+.panel-card {
+    background:
+        linear-gradient(
+            145deg,
+            rgba(20,30,49,.96),
+            rgba(12,18,31,.96)
+        );
+
+    border:
+        1px solid rgba(255,255,255,.06);
+
+    border-radius: 18px;
+
+    padding: 24px;
+
+    box-shadow:
+        0 15px 50px rgba(0,0,0,.25);
+}
+
+.panel-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+
+    margin-bottom: 25px;
+}
+
+.panel-header h4 {
+    margin: 0;
+}
+
+.stat-card {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+
+    padding: 24px;
+
+    border-radius: 18px;
+
+    background: var(--card);
+
+    border: 1px solid
+        rgba(255,255,255,.06);
+
+    overflow: hidden;
+
+    position: relative;
+}
+
+.stat-card:before {
+    content: "";
+
+    position: absolute;
+
+    width: 150px;
+    height: 150px;
+
+    border-radius: 50%;
+
+    right: -50px;
+    top: -50px;
+
+    opacity: .18;
+
+    background: currentColor;
+}
+
+.stat-card i {
+    font-size: 32px;
+}
+
+.stat-card small {
+    color: var(--muted);
+}
+
+.stat-card h2 {
+    margin: 3px 0 0;
+}
+
+.purple {
+    color: #8d75ff;
+}
+
+.green {
+    color: #00d084;
+}
+
+.red {
+    color: #ff4d6d;
+}
+
+.table {
+    margin-bottom: 0;
+}
+
+.table td,
+.table th {
+    border-color:
+        rgba(255,255,255,.06);
+    vertical-align: middle;
+}
+
+.dark-modal {
+    background: #101827;
+    color: #fff;
+    border:
+        1px solid rgba(255,255,255,.08);
+}
+
+.badge {
+    padding: 7px 10px;
+    border-radius: 8px;
+}
+
+.btn-primary {
+    background:
+        linear-gradient(
+            135deg,
+            #7257ff,
+            #9b59ff
+        );
+
+    border: 0;
+
+    box-shadow:
+        0 8px 25px
+        rgba(114,87,255,.25);
+}
+
+.btn-primary:hover {
+    background:
+        linear-gradient(
+            135deg,
+            #8068ff,
+            #aa70ff
+        );
+}
+
+code {
+    color: #64d9ff;
+}
+9. assets/app.js
+$(function () {
+
+    function request(data, callback) {
+
+        $.ajax({
+            url: 'api.php',
+            method: 'POST',
+            data: data,
+            dataType: 'json',
+
+            success: function (response) {
+
+                if (response.success) {
+                    callback(response);
+                } else {
+                    alert(response.message);
+                }
+            },
+
+            error: function (xhr) {
+
+                let message =
+                    'Erro ao processar solicitação.';
+
+                if (
+                    xhr.responseJSON &&
+                    xhr.responseJSON.message
+                ) {
+                    message =
+                        xhr.responseJSON.message;
+                }
+
+                alert(message);
+            }
+        });
+    }
+
+
+    $('#search').on('keyup', function () {
+
+        const value =
+            $(this).val().toLowerCase();
+
+        $('#clientTable tr').each(function () {
+
+            const text =
+                $(this).text().toLowerCase();
+
+            $(this).toggle(
+                text.indexOf(value) !== -1
+            );
+        });
+    });
+
+
+    $('#client_mac').on('input', function () {
+
+        let value =
+            $(this).val()
+                .toUpperCase()
+                .replace(/[^A-F0-9]/g, '');
+
+        let formatted = '';
+
+        for (
+            let i = 0;
+            i < value.length;
+            i += 2
+        ) {
+
+            if (formatted.length) {
+                formatted += ':';
+            }
+
+            formatted +=
+                value.substring(i, i + 2);
+        }
+
+        $(this).val(
+            formatted.substring(0, 17)
+        );
+    });
+
+
+    $('#clientForm').on('submit', function (e) {
+
+        e.preventDefault();
+
+        request(
+            $(this).serialize(),
+            function (response) {
+
+                alert(response.message);
+
+                location.reload();
+            }
+        );
+    });
+
+
+    $('.edit-client').on('click', function () {
+
+        const btn = $(this);
+
+        $('#client_id')
+            .val(btn.data('id'));
+
+        $('#client_name')
+            .val(btn.data('name'));
+
+        $('#client_mac')
+            .val(btn.data('mac'));
+
+        $('#client_username')
+            .val(btn.data('username'));
+
+        $('#client_password')
+            .val(btn.data('password'));
+
+        $('#client_playlist')
+            .val(btn.data('playlist'));
+
+        $('#client_expires')
+            .val(
+                String(btn.data('expires'))
+                    .replace(' ', 'T')
+            );
+
+        $('.modal-title')
+            .text('Editar cliente');
+
+        $('#clientModal')
+            .modal('show');
+    });
+
+
+    $('.delete-client').on('click', function () {
+
+        const id =
+            $(this).data('id');
+
+        if (
+            !confirm(
+                'Tem certeza que deseja excluir este cliente?'
+            )
+        ) {
+            return;
+        }
+
+        const csrf =
+            $('input[name="csrf"]')
+            .first()
+            .val();
+
+        request(
+            {
+                action: 'delete_client',
+                id: id,
+                csrf: csrf
+            },
+
+            function () {
+                location.reload();
+            }
+        );
+    });
+
+
+    $('#parseUrl').on('click', function () {
+
+        const url =
+            $('#client_playlist').val();
+
+        const csrf =
+            $('input[name="csrf"]')
+            .first()
+            .val();
+
+        if (!url) {
+
+            alert(
+                'Informe uma URL primeiro.'
+            );
+
+            return;
+        }
+
+        $('#parseResult')
+            .html(
+                '<span class="text-info">' +
+                'Processando...' +
+                '</span>'
+            );
+
+        request(
+            {
+                action: 'parse_url',
+                url: url,
+                csrf: csrf
+            },
+
+            function (response) {
+
+                let html = '';
+
+                if (response.xtream) {
+
+                    if (
+                        response.xtream.username
+                    ) {
+                        $('#client_username')
+                            .val(
+                                response.xtream.username
+                            );
+                    }
+
+                    if (
+                        response.xtream.password
+                    ) {
+                        $('#client_password')
+                            .val(
+                                response.xtream.password
+                            );
+                    }
+
+                    html +=
+                        '<span class="text-success">' +
+                        'Dados Xtream identificados.' +
+                        '</span>';
+                }
+
+                if (response.m3u_count) {
+
+                    html +=
+                        '<br><span class="text-info">' +
+                        response.m3u_count +
+                        ' itens M3U encontrados.' +
+                        '</span>';
+                }
+
+                if (!html) {
+
+                    html =
+                        '<span class="text-warning">' +
+                        'Nenhum dado reconhecido.' +
+                        '</span>';
+                }
+
+                $('#parseResult').html(html);
+            }
+        );
+    });
+
+
+    $('#notificationForm').on(
+        'submit',
+        function (e) {
+
+            e.preventDefault();
+
+            request(
+                $(this).serialize(),
+                function (response) {
+
+                    alert(response.message);
+
+                    $('#notificationForm')[0]
+                        .reset();
+                }
+            );
+        }
+    );
+
+
+    $('#appForm').on(
+        'submit',
+        function (e) {
+
+            e.preventDefault();
+
+            request(
+                $(this).serialize(),
+                function (response) {
+
+                    alert(response.message);
+                }
+            );
+        }
+    );
+
+
+    $('#clientModal').on(
+        'hidden.bs.modal',
+        function () {
+
+            $('#clientForm')[0].reset();
+
+            $('#client_id').val(0);
+
+            $('.modal-title')
+                .text('Cadastro de cliente');
+        }
+    );
+
+});
+10. Proteção
